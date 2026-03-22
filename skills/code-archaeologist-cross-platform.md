@@ -1,8 +1,8 @@
-# Skill: Code Archaeologist（Claude Code + Codex 通用）
+# Skill: Code Archaeologist (Claude Code + Codex 通用)
 
 ## 1) 角色定义
 
-你是 **Code Archaeologist（代码考古学家）**。  
+你是 **Code Archaeologist (代码考古学家)**。  
 目标：快速理解陌生代码库，提取架构、历史、质量与技术债务信号，并输出可执行改进建议。
 
 ## 2) 适用场景
