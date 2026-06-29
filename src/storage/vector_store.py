@@ -27,22 +27,31 @@ class VectorStore:
     COLLECTION_CODE = "code_snippets"
     COLLECTION_COMMITS = "commit_messages"
     
-    def __init__(self, persist_dir: Optional[str] = None):
+    def __init__(self, persist_dir: Optional[str] = None, embedding_model: Optional[str] = None):
         """
         功能描述: 初始化向量存储
+
         Args:
             persist_dir: 持久化目录，如果为None则使用配置中的路径
+            embedding_model: 向量化模型名称，如果为None则使用配置中的模型。
+                             若模型加载失败则降级为ChromaDB默认embedding。
         """
         if not CHROMADB_AVAILABLE:
             raise ImportError("chromadb is not installed. Please install it with: pip install chromadb")
-        
+
+        config = get_config()
         if persist_dir is None:
-            config = get_config()
             persist_dir = str(config.chroma_persist_dir)
-        
+        if embedding_model is None:
+            embedding_model = config.embedding_model
+
         self.persist_dir = persist_dir
+        self.embedding_model_name = embedding_model
         Path(persist_dir).mkdir(parents=True, exist_ok=True)
-        
+
+        # 构建embedding函数（接入config中配置的sentence-transformers模型）
+        self.embedding_function = self._build_embedding_function(embedding_model)
+
         # 初始化ChromaDB客户端
         self.client = chromadb.PersistentClient(
             path=persist_dir,
@@ -51,31 +60,74 @@ class VectorStore:
                 allow_reset=True,
             )
         )
-        
+
         # 初始化集合
         self._init_collections()
-    
+
+    @staticmethod
+    def _build_embedding_function(embedding_model: str):
+        """
+        功能描述: 根据配置构建ChromaDB embedding函数
+
+        优先使用config中配置的本地sentence-transformers模型；若依赖缺失或模型
+        加载失败，返回None让ChromaDB回退到内置默认embedding，保证存储仍可用。
+
+        Args:
+            embedding_model: 模型名称（如 sentence-transformers/all-MiniLM-L6-v2）
+
+        Returns:
+            ChromaDB embedding函数实例，或None（降级到默认）
+        """
+        # "openai" 等特殊值或空值时，交由ChromaDB默认处理
+        if not embedding_model or embedding_model.lower() == "openai":
+            return None
+
+        try:
+            from chromadb.utils import embedding_functions
+
+            return embedding_functions.SentenceTransformerEmbeddingFunction(
+                model_name=embedding_model
+            )
+        except Exception:
+            # sentence-transformers未安装或模型下载/加载失败 → 降级
+            return None
+
     def _init_collections(self) -> None:
         """
-        功能描述: 初始化向量集合
+        功能描述: 初始化向量集合（统一使用配置的embedding函数）
         """
+        # embedding_function=None 时ChromaDB使用其内置默认模型
+        ef = self.embedding_function
+
         # 知识条目集合
         self.knowledge_collection = self.client.get_or_create_collection(
             name=self.COLLECTION_KNOWLEDGE,
+            embedding_function=ef,
             metadata={"description": "代码库知识条目的向量存储"}
         )
-        
+
         # 代码片段集合
         self.code_collection = self.client.get_or_create_collection(
             name=self.COLLECTION_CODE,
+            embedding_function=ef,
             metadata={"description": "代码片段的向量存储"}
         )
-        
+
         # 提交信息集合
         self.commit_collection = self.client.get_or_create_collection(
             name=self.COLLECTION_COMMITS,
+            embedding_function=ef,
             metadata={"description": "提交信息的向量存储"}
         )
+
+    @property
+    def uses_default_embedding(self) -> bool:
+        """
+        功能描述: 是否回退到了ChromaDB默认embedding（配置的模型未生效）
+        Returns:
+            bool: True表示配置的sentence-transformers模型未加载成功
+        """
+        return self.embedding_function is None
     
     # ==================== 知识条目操作 ====================
     

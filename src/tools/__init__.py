@@ -28,6 +28,10 @@ from .ast_tools import (
     get_function_signature,
 )
 
+from .search_tools import (
+    search_project_knowledge,
+)
+
 __all__ = [
     # Git工具
     "analyze_git_history",
@@ -48,4 +52,6 @@ __all__ = [
     "find_function_callers",
     "find_class_hierarchy",
     "get_function_signature",
+    # 语义搜索工具
+    "search_project_knowledge",
 ]

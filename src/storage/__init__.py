@@ -6,9 +6,11 @@
 from .sqlite_store import SQLiteStore
 from .vector_store import VectorStore
 from .graph_store import GraphStore
+from .persistence import AnalysisPersistence
 
 __all__ = [
     "SQLiteStore",
     "VectorStore",
     "GraphStore",
+    "AnalysisPersistence",
 ]

@@ -346,7 +346,15 @@ def structure(
         raise typer.Exit(1)
     
     # 显示统计
-    stats = result.get("stats", {})
+    # 注: analyze_git_history 把统计直接放在返回 dict 顶层（无 "stats" 包装），
+    # 且 commits 列表自带 insertions/deletions，这里据此聚合。
+    commits_all = result.get("commits", [])
+    date_range = result.get("date_range", {}) or {}
+    date_span = "N/A"
+    if date_range.get("earliest") and date_range.get("latest"):
+        date_span = f"{date_range['earliest'][:10]} ~ {date_range['latest'][:10]}"
+    total_additions = sum(c.get("insertions", 0) for c in commits_all)
+    total_deletions = sum(c.get("deletions", 0) for c in commits_all)
     
     table = Table(title="📊 代码结构统计")
     table.add_column("指标", style="cyan")
@@ -422,11 +430,11 @@ def history(
     table.add_column("指标", style="cyan")
     table.add_column("值", style="magenta")
     
-    table.add_row("总提交数", str(stats.get("total_commits", 0)))
-    table.add_row("贡献者数", str(stats.get("contributor_count", 0)))
-    table.add_row("时间跨度", stats.get("date_range", "N/A"))
-    table.add_row("总添加行数", str(stats.get("total_additions", 0)))
-    table.add_row("总删除行数", str(stats.get("total_deletions", 0)))
+    table.add_row("总提交数", str(result.get("total_commits", 0)))
+    table.add_row("贡献者数", str(result.get("contributors_count", 0)))
+    table.add_row("时间跨度", date_span)
+    table.add_row("总添加行数", str(total_additions))
+    table.add_row("总删除行数", str(total_deletions))
     
     console.print(table)
     
@@ -480,8 +488,11 @@ def fossils(
         raise typer.Exit(1)
     
     # 显示统计
-    fossil_count = result.get("fossil_count", 0)
-    total_fossil_lines = result.get("total_fossil_lines", 0)
+    # 注: detect_code_fossils 返回键为 fossils_count（复数），且无 total_fossil_lines，
+    # 总行数从 fossils 列表聚合。
+    fossils_list_all = result.get("fossils", [])
+    fossil_count = result.get("fossils_count", len(fossils_list_all))
+    total_fossil_lines = sum(fo.get("lines", 0) for fo in fossils_list_all)
     
     console.print(Panel(
         f"发现 [bold]{fossil_count}[/bold] 个代码化石\n"
@@ -501,7 +512,7 @@ def fossils(
         
         for fossil in fossils_list:
             table.add_row(
-                fossil.get("file", "")[:40],
+                (fossil.get("file_path") or fossil.get("file", ""))[:40],
                 str(fossil.get("lines", 0)),
                 fossil.get("last_modified", "")[:10],
                 str(fossil.get("days_since_modified", 0)),
@@ -625,6 +636,66 @@ def file(
                     f"  [{severity_color}]●[/{severity_color}] "
                     f"行 {smell.get('line', 0)}: {smell.get('description', '')}"
                 )
+
+
+@app.command()
+def search(
+    project_path: str = typer.Argument(
+        ...,
+        help="要检索的项目路径（需先 analyze 过）",
+    ),
+    query: str = typer.Argument(
+        ...,
+        help="检索问题或关键词",
+    ),
+    top: int = typer.Option(
+        5,
+        "--top", "-n",
+        help="返回结果数量",
+    ),
+):
+    """
+    🔎 在已分析项目的知识库中进行语义检索
+    """
+    print_banner()
+
+    try:
+        path = validate_project_path(project_path)
+    except typer.BadParameter as e:
+        console.print(f"[red]错误: {e}[/red]")
+        raise typer.Exit(1)
+
+    console.print(f"\n[bold]📂 项目:[/bold] {path}")
+    console.print(f"[bold]🔎 检索:[/bold] {query}\n")
+
+    archaeologist = CodeArchaeologist(str(path))
+
+    with console.status("[bold green]检索知识库...[/bold green]"):
+        result = archaeologist.search(query, n_results=top)
+
+    if result.get("hint"):
+        console.print(f"[yellow]{result['hint']}[/yellow]")
+        return
+
+    results = result.get("results", [])
+    if not results:
+        console.print("[yellow]未找到相关知识条目。[/yellow]")
+        return
+
+    backend = result.get("backend", "")
+    backend_label = "向量语义检索" if backend == "vector" else "关键词检索（降级）"
+    console.print(f"[dim]检索方式: {backend_label} | 命中 {len(results)} 条[/dim]\n")
+
+    for i, r in enumerate(results, 1):
+        meta = r.get("metadata", {})
+        title = meta.get("title", "未命名")
+        score = r.get("score", 0)
+        doc = r.get("document", "")
+        console.print(Panel(
+            Markdown(doc[:600]),
+            title=f"{i}. {title}  (相关度 {score:.2f})",
+            border_style="cyan",
+        ))
 
 
 def main():

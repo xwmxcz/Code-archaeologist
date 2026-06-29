@@ -38,6 +38,7 @@ from ..tools import (
     get_function_signature,
 )
 from ..utils.config import get_config
+from ..tools import search_project_knowledge
 
 
 # 系统提示词
@@ -211,6 +212,9 @@ QUALITY_TOOLS = [
     estimate_tech_debt,
 ]
 
+# chat 工作流在全部分析工具之外，额外提供语义检索工具，实现 RAG（检索增强生成）
+CHAT_TOOLS = ALL_TOOLS + [search_project_knowledge]
+
 
 def create_coordinator_agent(tools: List = None):
     """
@@ -223,7 +227,7 @@ def create_coordinator_agent(tools: List = None):
         Agent: 协调者Agent
     """
     if tools is None:
-        tools = ALL_TOOLS
+        tools = CHAT_TOOLS
     
     llm = create_llm()
     llm_with_tools = llm.bind_tools(tools)
@@ -360,6 +364,8 @@ def coordinator_node(state: ArchaeologistState) -> Dict[str, Any]:
 文件数量: {len(state.get('files_to_analyze', []))}
 
 用户问题: {query}
+
+提示: 如需项目的综合背景（架构、技术债务、代码化石、贡献者、循环依赖等），可调用 search_project_knowledge 工具检索已有分析知识库，其 project_path 参数请使用上面的"项目路径"。
 """
     
     if not messages:
@@ -590,8 +596,8 @@ def _generate_recommendations(state: ArchaeologistState) -> List[str]:
     git_analysis = state.get("git_analysis", {})
     if git_analysis:
         fossils = git_analysis.get("fossils", {})
-        if fossils.get("fossil_count", 0) > 10:
-            recommendations.append(f"发现 {fossils.get('fossil_count', 0)} 个代码化石，建议审查这些长期未修改的代码")
+        if fossils.get("fossils_count", 0) > 10:
+            recommendations.append(f"发现 {fossils.get('fossils_count', 0)} 个代码化石，建议审查这些长期未修改的代码")
     
     return recommendations
 
@@ -606,7 +612,7 @@ def tool_node(state: ArchaeologistState) -> Dict[str, Any]:
     Returns:
         Dict: 状态更新
     """
-    tool_executor = ToolNode(ALL_TOOLS)
+    tool_executor = ToolNode(CHAT_TOOLS)
     
     messages = state.get("messages", [])
     if not messages:
@@ -770,7 +776,17 @@ class CodeArchaeologist:
         
         result = self.analysis_workflow.invoke(initial_state)
         self._state = result
-        
+
+        # 将分析结果持久化并提取知识条目（失败不影响报告返回）
+        persist_summary = None
+        try:
+            from ..storage import AnalysisPersistence
+
+            persistence = AnalysisPersistence(self.project_path, self.project_name)
+            persist_summary = persistence.persist_all(result)
+        except Exception:
+            persist_summary = None
+
         return {
             "report": result.get("report"),
             "recommendations": result.get("recommendations", []),
@@ -778,6 +794,7 @@ class CodeArchaeologist:
             "structure_analysis": result.get("structure_analysis"),
             "quality_analysis": result.get("quality_analysis"),
             "tech_debt_analysis": result.get("tech_debt_analysis"),
+            "persistence": persist_summary,
         }
     
     def chat(self, query: str) -> str:
@@ -888,4 +905,34 @@ class CodeArchaeologist:
             "ast": ast_result,
             "complexity": complexity_result,
             "smells": smells_result,
+        }
+
+    def search(self, query: str, n_results: int = 5) -> Dict[str, Any]:
+        """
+        功能描述: 在已分析项目的知识库中进行语义检索（向量优先，降级关键词）
+
+        Args:
+            query: 检索问题
+            n_results: 返回结果数量
+
+        Returns:
+            Dict: 检索结果 {"query","count","results","backend"}
+        """
+        from ..storage import AnalysisPersistence
+
+        persistence = AnalysisPersistence(self.project_path, self.project_name)
+        persistence._lookup_project_id()
+        if not persistence.project_id:
+            return {
+                "query": query,
+                "count": 0,
+                "results": [],
+                "hint": "该项目尚未分析，请先运行 analyze 生成知识库。",
+            }
+        results = persistence.search(query, n_results=n_results)
+        return {
+            "query": query,
+            "count": len(results),
+            "results": results,
+            "backend": "vector" if persistence.vector_available else "sqlite_keyword",
         }

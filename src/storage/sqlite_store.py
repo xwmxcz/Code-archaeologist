@@ -715,3 +715,258 @@ class SQLiteStore:
                 "tech_debt_count": debt_stats["count"] or 0,
                 "fossil_count": fossil_stats["count"] or 0,
             }
+
+    # ==================== 依赖关系操作 ====================
+
+    def save_dependency(self, dep) -> None:
+        """
+        功能描述: 保存单条依赖关系
+        Args:
+            dep: Dependency 实例
+        """
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                INSERT OR REPLACE INTO dependencies
+                (id, project_id, source_file, target_file, dependency_type,
+                 source_element, target_element, line_number, strength, is_circular)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                dep.id,
+                dep.project_id,
+                dep.source_file,
+                dep.target_file,
+                dep.dependency_type.value,
+                dep.source_element,
+                dep.target_element,
+                dep.line_number,
+                dep.strength,
+                1 if dep.is_circular else 0,
+            ))
+
+    def save_dependencies(self, deps) -> None:
+        """
+        功能描述: 批量保存依赖关系
+        Args:
+            deps: Dependency 列表
+        """
+        for dep in deps:
+            self.save_dependency(dep)
+
+    def get_dependencies(self, project_id: str):
+        """
+        功能描述: 获取项目的所有依赖关系
+        Args:
+            project_id: 项目ID
+        Returns:
+            List[Dependency]: 依赖关系列表
+        """
+        from ..models.dependency import Dependency, DependencyType
+
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM dependencies WHERE project_id = ?", (project_id,))
+            rows = cursor.fetchall()
+
+            return [
+                Dependency(
+                    id=row["id"],
+                    project_id=row["project_id"],
+                    source_file=row["source_file"],
+                    target_file=row["target_file"],
+                    dependency_type=DependencyType(row["dependency_type"]) if row["dependency_type"] else DependencyType.IMPORT,
+                    source_element=row["source_element"] or "",
+                    target_element=row["target_element"] or "",
+                    line_number=row["line_number"] or 0,
+                    strength=row["strength"] or 1.0,
+                    is_circular=bool(row["is_circular"]),
+                )
+                for row in rows
+            ]
+
+    # ==================== 知识条目操作 ====================
+
+    def save_knowledge_entry(self, entry) -> None:
+        """
+        功能描述: 保存单条知识条目（元数据落 SQLite，向量落 ChromaDB）
+        Args:
+            entry: KnowledgeEntry 实例
+        """
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                INSERT OR REPLACE INTO knowledge_entries
+                (id, project_id, title, content, summary, source_type, source_reference,
+                 related_files, related_commits, related_entries, tags, category,
+                 created_at, updated_at, importance_score, embedding_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                entry.id,
+                entry.project_id,
+                entry.title,
+                entry.content,
+                entry.summary,
+                entry.source_type.value,
+                entry.source_reference,
+                json.dumps(entry.related_files),
+                json.dumps(entry.related_commits),
+                json.dumps(entry.related_entries),
+                json.dumps(entry.tags),
+                entry.category,
+                entry.created_at.isoformat() if entry.created_at else None,
+                entry.updated_at.isoformat() if entry.updated_at else None,
+                entry.importance_score,
+                entry.embedding_id,
+            ))
+
+    def save_knowledge_entries(self, entries) -> None:
+        """
+        功能描述: 批量保存知识条目
+        Args:
+            entries: KnowledgeEntry 列表
+        """
+        for entry in entries:
+            self.save_knowledge_entry(entry)
+
+    def _row_to_knowledge_entry(self, row):
+        """
+        功能描述: 将数据库行转换为 KnowledgeEntry 对象
+        """
+        from ..models.knowledge import KnowledgeEntry, KnowledgeSourceType
+
+        return KnowledgeEntry(
+            id=row["id"],
+            project_id=row["project_id"],
+            title=row["title"] or "",
+            content=row["content"] or "",
+            summary=row["summary"],
+            source_type=KnowledgeSourceType(row["source_type"]) if row["source_type"] else KnowledgeSourceType.CODE_ANALYSIS,
+            source_reference=row["source_reference"] or "",
+            related_files=json.loads(row["related_files"]) if row["related_files"] else [],
+            related_commits=json.loads(row["related_commits"]) if row["related_commits"] else [],
+            related_entries=json.loads(row["related_entries"]) if row["related_entries"] else [],
+            tags=json.loads(row["tags"]) if row["tags"] else [],
+            category=row["category"] or "",
+            created_at=datetime.fromisoformat(row["created_at"]) if row["created_at"] else datetime.now(),
+            updated_at=datetime.fromisoformat(row["updated_at"]) if row["updated_at"] else datetime.now(),
+            importance_score=row["importance_score"] or 0.5,
+            embedding_id=row["embedding_id"],
+        )
+
+    def get_knowledge_entries(self, project_id: str):
+        """
+        功能描述: 获取项目的所有知识条目
+        Args:
+            project_id: 项目ID
+        Returns:
+            List[KnowledgeEntry]: 知识条目列表
+        """
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT * FROM knowledge_entries WHERE project_id = ? ORDER BY importance_score DESC",
+                (project_id,)
+            )
+            rows = cursor.fetchall()
+            return [self._row_to_knowledge_entry(row) for row in rows]
+
+    def search_knowledge_keyword(self, query: str, project_id=None, limit: int = 10):
+        """
+        功能描述: 基于关键词的知识条目检索（向量检索不可用时的降级方案）
+
+        在 title / content / summary / tags 上做 LIKE 匹配，返回带朴素评分的结果，
+        与 VectorStore.search_knowledge 的返回结构保持一致（含 score 字段）。
+
+        Args:
+            query: 检索词
+            project_id: 项目ID过滤，可选
+            limit: 返回数量
+
+        Returns:
+            List[Dict]: [{"id","document","metadata","score"}]
+        """
+        like = f"%{query}%"
+        sql = (
+            "SELECT * FROM knowledge_entries "
+            "WHERE (title LIKE ? OR content LIKE ? OR summary LIKE ? OR tags LIKE ?)"
+        )
+        params = [like, like, like, like]
+        if project_id:
+            sql += " AND project_id = ?"
+            params.append(project_id)
+        sql += " ORDER BY importance_score DESC LIMIT ?"
+        params.append(limit)
+
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(sql, tuple(params))
+            rows = cursor.fetchall()
+
+        results = []
+        q_lower = query.lower()
+        for row in rows:
+            entry = self._row_to_knowledge_entry(row)
+            text = entry.get_searchable_text().lower()
+            # 朴素评分：命中次数 + 重要性加权，归一到 (0,1]
+            hits = text.count(q_lower) if q_lower else 0
+            score = min(1.0, 0.4 + 0.1 * hits + 0.3 * entry.importance_score)
+            results.append({
+                "id": entry.id,
+                "document": entry.get_searchable_text(),
+                "metadata": {
+                    "title": entry.title,
+                    "category": entry.category,
+                    "source_type": entry.source_type.value,
+                    "source_reference": entry.source_reference,
+                    "importance_score": entry.importance_score,
+                },
+                "score": round(score, 3),
+            })
+        return results
+
+    # ==================== 分析历史操作 ====================
+
+    def save_analysis_record(
+        self,
+        project_id: str,
+        analysis_type: str,
+        status: str = "completed",
+        result_summary: str = "",
+        started_at=None,
+        completed_at=None,
+    ) -> str:
+        """
+        功能描述: 记录一次分析的元信息到 analysis_history
+        Args:
+            project_id: 项目ID
+            analysis_type: 分析类型（如 full_analysis / chat）
+            status: 状态
+            result_summary: 结果摘要
+            started_at: 开始时间(datetime)，默认now
+            completed_at: 完成时间(datetime)，默认now
+        Returns:
+            str: 记录ID
+        """
+        import uuid
+
+        record_id = str(uuid.uuid4())
+        now = datetime.now()
+        started = started_at or now
+        completed = completed_at or now
+
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                INSERT INTO analysis_history
+                (id, project_id, analysis_type, started_at, completed_at, status, result_summary)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, (
+                record_id,
+                project_id,
+                analysis_type,
+                started.isoformat(),
+                completed.isoformat(),
+                status,
+                result_summary,
+            ))
+        return record_id
